@@ -1,0 +1,740 @@
+// NIX Open — Agente de Cobrança Inteligente
+// Schema multiempresa. Todas as entidades de negócio carregam organizationId.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────── Organização / acesso ───────────────────────────
+
+enum OrganizationStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+model Organization {
+  id        String             @id @default(cuid())
+  name      String
+  slug      String             @unique
+  document  String? // CNPJ da empresa credora
+  status    OrganizationStatus @default(ACTIVE)
+  timezone  String             @default("America/Sao_Paulo")
+  settings  Json               @default("{}")
+  createdAt DateTime           @default(now())
+  updatedAt DateTime           @updatedAt
+
+  users               User[]
+  roles               Role[]
+  customers           Customer[]
+  receivables         Receivable[]
+  payments            PaymentTransaction[]
+  promises            PaymentPromise[]
+  negotiations        Negotiation[]
+  conversations       Conversation[]
+  messages            Message[]
+  automationRules     AutomationRule[]
+  automationExecs     AutomationExecution[]
+  integrations        Integration[]
+  integrationEvents   IntegrationEvent[]
+  approvalRequests    ApprovalRequest[]
+  auditLogs           AuditLog[]
+  agentRuns           AgentRun[]
+  agentToolCalls      AgentToolCall[]
+  messageTemplates    MessageTemplate[]
+  optOuts             OptOutRecord[]
+  jobs                Job[]
+  paymentWebhookEvents PaymentWebhookEvent[]
+}
+
+// Catálogo global de permissões (semeado na migração/seed)
+model Permission {
+  key         String   @id
+  description String
+  roles       Role[]   @relation("RolePermissions")
+}
+
+model Role {
+  id             String          @id @default(cuid())
+  organizationId String
+  organization   Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String
+  key            String // owner | admin | finance | operator | viewer
+  permissions    Permission[]    @relation("RolePermissions")
+  users          User[]
+  createdAt      DateTime        @default(now())
+
+  @@unique([organizationId, key])
+  @@index([organizationId])
+}
+
+model User {
+  id             String       @id @default(cuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  roleId         String
+  role           Role         @relation(fields: [roleId], references: [id])
+  name           String
+  email          String       @unique
+  passwordHash   String
+  status         String       @default("active") // active | disabled
+  lastLoginAt    DateTime?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  sessions           Session[]
+  decidedApprovals   ApprovalRequest[] @relation("ApprovalDecider")
+  requestedApprovals ApprovalRequest[] @relation("ApprovalRequester")
+  assignedReceivables Receivable[]    @relation("ReceivableAssignee")
+
+  @@index([organizationId])
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String   @unique
+  ip        String?
+  userAgent String?
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+// ───────────────────────────── Clientes / cobranças ─────────────────────────
+
+enum PersonType {
+  PF
+  PJ
+}
+
+enum CustomerStatus {
+  ACTIVE
+  INACTIVE
+  BLOCKED
+}
+
+model Customer {
+  id             String         @id @default(cuid())
+  organizationId String
+  organization   Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String
+  personType     PersonType     @default(PJ)
+  document       String // CPF ou CNPJ (apenas dígitos)
+  email          String?
+  phone          String? // E.164: +5511999999999
+  status         CustomerStatus @default(ACTIVE)
+  whatsappOptOut Boolean        @default(false)
+  notes          String?
+  externalErpId  String?
+  financialOwner String?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  receivables    Receivable[]
+  payments       PaymentTransaction[]
+  promises       PaymentPromise[]
+  negotiations   Negotiation[]
+  conversations  Conversation[]
+  messages       Message[]
+  approvals      ApprovalRequest[]
+  optOuts        OptOutRecord[]
+
+  @@unique([organizationId, document])
+  @@index([organizationId, name])
+  @@index([organizationId, phone])
+}
+
+enum ReceivableStatus {
+  UPCOMING // A vencer
+  OVERDUE // Vencida
+  IN_COLLECTION // Em cobrança
+  IN_NEGOTIATION // Em negociação
+  PROMISED // Promessa de pagamento
+  AWAITING_APPROVAL // Aguardando aprovação
+  PARTIALLY_PAID // Parcialmente paga
+  PAID // Paga
+  DISPUTED // Contestada
+  CANCELLED // Cancelada
+  HUMAN_REVIEW // Encaminhada para análise humana
+}
+
+model Receivable {
+  id              String           @id @default(cuid())
+  organizationId  String
+  organization    Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  customerId      String
+  customer        Customer         @relation(fields: [customerId], references: [id])
+  documentNumber  String
+  description     String?
+  originalAmount  Decimal          @db.Decimal(14, 2)
+  updatedAmount   Decimal          @db.Decimal(14, 2)
+  paidAmount      Decimal          @default(0) @db.Decimal(14, 2)
+  issueDate       DateTime
+  dueDate         DateTime
+  status          ReceivableStatus @default(UPCOMING)
+  origin          String           @default("manual") // manual | simulated_erp | omie | sap | tovs | sankhya | generic
+  erpId           String?
+  financialOwner  String?
+  lastInteractionAt DateTime?
+  assignedToId    String?
+  assignedTo      User?            @relation("ReceivableAssignee", fields: [assignedToId], references: [id])
+  metadata        Json             @default("{}")
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  payments       PaymentTransaction[]
+  promises       PaymentPromise[]
+  negotiations   Negotiation[]
+  executions     AutomationExecution[]
+  approvals      ApprovalRequest[]
+  agentRuns      AgentRun[]
+
+  @@unique([organizationId, documentNumber, customerId])
+  @@index([organizationId, status, dueDate])
+  @@index([organizationId, customerId])
+}
+
+enum PaymentStatus {
+  PENDING
+  PROCESSING
+  CONFIRMED
+  FAILED
+  REFUNDED
+  EXPIRED
+}
+
+enum PaymentMethod {
+  PIX
+  BOLETO
+  CARD
+  BANK_TRANSFER
+  OTHER
+}
+
+model PaymentTransaction {
+  id             String        @id @default(cuid())
+  organizationId String
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  receivableId   String
+  receivable     Receivable    @relation(fields: [receivableId], references: [id])
+  customerId     String
+  customer       Customer      @relation(fields: [customerId], references: [id])
+  provider       String        @default("simulated") // simulated | asaas | pagarme
+  externalId     String?
+  idempotencyKey String        @unique
+  method         PaymentMethod @default(PIX)
+  amount         Decimal       @db.Decimal(14, 2)
+  status         PaymentStatus @default(PENDING)
+  checkoutUrl    String?
+  paidAt         DateTime?
+  rawPayload     Json          @default("{}")
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  @@index([organizationId, status])
+  @@index([receivableId])
+}
+
+enum PromiseStatus {
+  OPEN
+  KEPT
+  BROKEN
+  CANCELLED
+}
+
+model PaymentPromise {
+  id             String        @id @default(cuid())
+  organizationId String
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  receivableId   String
+  receivable     Receivable    @relation(fields: [receivableId], references: [id])
+  customerId     String
+  customer       Customer      @relation(fields: [customerId], references: [id])
+  promisedAmount Decimal       @db.Decimal(14, 2)
+  promisedDate   DateTime
+  status         PromiseStatus @default(OPEN)
+  source         String        @default("agent") // agent | human | erp
+  notes          String?
+  followUpJobId  String?
+  createdById    String?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  @@index([organizationId, status, promisedDate])
+  @@index([receivableId])
+}
+
+enum NegotiationKind {
+  DISCOUNT
+  INSTALLMENT
+  EXTENSION
+  SETTLEMENT
+}
+
+enum NegotiationStatus {
+  PROPOSED
+  AWAITING_APPROVAL
+  APPROVED
+  REJECTED
+  ACCEPTED
+  EXPIRED
+  CANCELLED
+}
+
+model Negotiation {
+  id                 String            @id @default(cuid())
+  organizationId     String
+  organization       Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  receivableId       String
+  receivable         Receivable        @relation(fields: [receivableId], references: [id])
+  customerId         String
+  customer           Customer          @relation(fields: [customerId], references: [id])
+  kind               NegotiationKind
+  status             NegotiationStatus @default(PROPOSED)
+  proposal           Json // { discountPercent, installments, dueDates[], totalAmount, ... }
+  justification      String?
+  createdBy          String            @default("agent") // agent | human
+  approvalRequestId  String?
+  approvalRequest    ApprovalRequest?  @relation(fields: [approvalRequestId], references: [id])
+  validUntil         DateTime?
+  createdAt          DateTime          @default(now())
+  updatedAt          DateTime          @updatedAt
+
+  @@index([organizationId, status])
+  @@index([receivableId])
+}
+
+// ───────────────────────────── Conversas / mensagens ─────────────────────────
+
+enum Channel {
+  WHATSAPP
+  WHATSAPP_SIMULATOR
+  EMAIL
+  SYSTEM
+}
+
+enum ConversationMode {
+  AGENT
+  HUMAN
+}
+
+enum ConversationStatus {
+  OPEN
+  CLOSED
+}
+
+model Conversation {
+  id             String             @id @default(cuid())
+  organizationId String
+  organization   Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  customerId     String
+  customer       Customer           @relation(fields: [customerId], references: [id])
+  channel        Channel
+  mode           ConversationMode   @default(AGENT)
+  status         ConversationStatus @default(OPEN)
+  phone          String?
+  subject        String?
+  lastMessageAt  DateTime?
+  lastInboundAt  DateTime?
+  lastOutboundAt DateTime?
+  unreadCount    Int                @default(0)
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+
+  messages Message[]
+  runs     AgentRun[]
+
+  @@index([organizationId, status, lastMessageAt])
+  @@index([organizationId, customerId])
+}
+
+enum MessageDirection {
+  INBOUND
+  OUTBOUND
+}
+
+enum MessageType {
+  TEXT
+  AUDIO
+  IMAGE
+  DOCUMENT
+  TEMPLATE
+  SYSTEM
+}
+
+enum MessageStatus {
+  QUEUED
+  SENT
+  DELIVERED
+  READ
+  FAILED
+  RECEIVED
+}
+
+enum MessageAuthor {
+  AGENT
+  HUMAN
+  SYSTEM
+  CUSTOMER
+}
+
+model Message {
+  id             String           @id @default(cuid())
+  organizationId String
+  organization   Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  conversationId String
+  conversation   Conversation     @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  customerId     String?
+  customer       Customer?        @relation(fields: [customerId], references: [id])
+  direction      MessageDirection
+  channel        Channel
+  type           MessageType      @default(TEXT)
+  body           String?
+  mediaUrl       String?
+  mediaMimeType  String?
+  externalId     String? // wamid
+  status         MessageStatus    @default(QUEUED)
+  errorCode      String?
+  errorMessage   String?
+  author         MessageAuthor    @default(AGENT)
+  intent         String?
+  templateName   String?
+  rawPayload     Json             @default("{}")
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  agentRuns AgentRun[]
+
+  @@unique([channel, externalId])
+  @@index([conversationId, createdAt])
+  @@index([organizationId, direction, createdAt])
+}
+
+// ───────────────────────────── Automação / fila ─────────────────────────────
+
+enum AutomationRuleType {
+  PRE_DUE_REMINDER
+  POST_DUE_COLLECTION
+  PROMISE_FOLLOWUP
+  CUSTOM
+}
+
+model AutomationRule {
+  id             String             @id @default(cuid())
+  organizationId String
+  organization   Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String
+  type           AutomationRuleType
+  enabled        Boolean            @default(true)
+  priority       Int                @default(0)
+  config         Json               @default("{}")
+  // config: { daysBefore?, daysAfter?, repeatEveryDays?, minIntervalHours?, allowedHoursStart?,
+  //           allowedHoursEnd?, maxAttempts?, channels[], templateId?, escalateAfterDays?, stopOnStatuses[],
+  //           negotiation: { maxDiscountPercent?, maxInstallments?, maxExtensionDays?, minInstallmentAmount? } }
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+
+  executions AutomationExecution[]
+
+  @@index([organizationId, enabled])
+}
+
+enum AutomationExecutionStatus {
+  QUEUED
+  RUNNING
+  SUCCEEDED
+  FAILED
+  SKIPPED
+}
+
+model AutomationExecution {
+  id             String                   @id @default(cuid())
+  organizationId String
+  organization   Organization             @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  ruleId         String
+  rule           AutomationRule           @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+  receivableId   String
+  receivable     Receivable               @relation(fields: [receivableId], references: [id])
+  jobId          String?
+  status         AutomationExecutionStatus @default(QUEUED)
+  attempts       Int                      @default(0)
+  lastError      String?
+  scheduledFor   DateTime
+  executedAt     DateTime?
+  result         Json                     @default("{}")
+  createdAt      DateTime                 @default(now())
+  updatedAt      DateTime                 @updatedAt
+
+  @@unique([ruleId, receivableId, scheduledFor])
+  @@index([organizationId, status, scheduledFor])
+}
+
+enum JobStatus {
+  PENDING
+  RUNNING
+  DONE
+  FAILED
+  DEAD
+}
+
+model Job {
+  id             String    @id @default(cuid())
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  type           String // send_collection | promise_followup | sync_erp | process_inbound_message | ...
+  payload        Json      @default("{}")
+  status         JobStatus @default(PENDING)
+  priority       Int       @default(0)
+  runAt          DateTime  @default(now())
+  attempts       Int       @default(0)
+  maxAttempts    Int       @default(5)
+  lastError      String?
+  dedupeKey      String?   @unique
+  lockedAt       DateTime?
+  lockedBy       String?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([status, runAt])
+  @@index([organizationId, type])
+}
+
+// ───────────────────────────── Integrações ──────────────────────────────────
+
+enum IntegrationType {
+  WHATSAPP
+  ERP
+  PAYMENTS
+}
+
+enum IntegrationStatus {
+  NOT_CONFIGURED
+  CONFIGURED
+  CONNECTED
+  ERROR
+  DISABLED
+}
+
+model Integration {
+  id               String            @id @default(cuid())
+  organizationId   String
+  organization     Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  type             IntegrationType
+  provider         String // meta | omie | sap | tovs | sankhya | generic_rest | asaas | pagarme | simulated
+  name             String
+  status           IntegrationStatus @default(NOT_CONFIGURED)
+  config           Json              @default("{}") // dados não sensíveis (phoneNumberId, appId, ...)
+  secretsEncrypted String? // AES-256-GCM (accessToken, appSecret, verifyToken, api keys...)
+  lastInboundAt    DateTime?
+  lastOutboundAt   DateTime?
+  lastError        String?
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+
+  events IntegrationEvent[]
+
+  @@unique([organizationId, type, provider])
+  @@index([organizationId, type])
+}
+
+enum EventDirection {
+  INBOUND
+  OUTBOUND
+}
+
+model IntegrationEvent {
+  id             String         @id @default(cuid())
+  organizationId String
+  organization   Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  integrationId  String
+  integration    Integration    @relation(fields: [integrationId], references: [id], onDelete: Cascade)
+  direction      EventDirection
+  eventType      String
+  externalId     String?
+  payload        Json           @default("{}")
+  status         String         @default("processed") // received | processed | failed | duplicated
+  error          String?
+  processedAt    DateTime?
+  createdAt      DateTime       @default(now())
+
+  @@unique([integrationId, externalId])
+  @@index([organizationId, createdAt])
+}
+
+model PaymentWebhookEvent {
+  id             String   @id @default(cuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  provider       String
+  externalEventId String
+  payload        Json
+  processedAt    DateTime?
+  createdAt      DateTime @default(now())
+
+  @@unique([provider, externalEventId])
+}
+
+model MessageTemplate {
+  id             String   @id @default(cuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String
+  waTemplateName String
+  language       String   @default("pt_BR")
+  category       String   @default("UTILITY") // UTILITY | MARKETING
+  status         String   @default("PENDING") // APPROVED | PENDING | REJECTED
+  bodyPreview    String
+  components     Json     @default("[]")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([organizationId, waTemplateName, language])
+  @@index([organizationId, status])
+}
+
+model OptOutRecord {
+  id             String       @id @default(cuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  customerId     String
+  customer       Customer     @relation(fields: [customerId], references: [id])
+  phone          String?
+  reason         String?
+  source         String       @default("whatsapp") // whatsapp | email | manual | api
+  active         Boolean      @default(true)
+  createdAt      DateTime     @default(now())
+
+  @@index([organizationId, customerId])
+}
+
+// ───────────────────────────── Aprovações / auditoria ───────────────────────
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXPIRED
+}
+
+enum ApprovalKind {
+  DISCOUNT
+  INSTALLMENT
+  EXTENSION
+  WRITE_OFF
+  MANUAL_ACTION
+  OTHER
+}
+
+model ApprovalRequest {
+  id               String         @id @default(cuid())
+  organizationId   String
+  organization     Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  kind             ApprovalKind
+  status           ApprovalStatus @default(PENDING)
+  receivableId     String?
+  receivable       Receivable?    @relation(fields: [receivableId], references: [id])
+  customerId       String?
+  customer         Customer?      @relation(fields: [customerId], references: [id])
+  requestedBy      String         @default("agent") // agent | user
+  requestedByUserId String?
+  requestedByUser  User?          @relation("ApprovalRequester", fields: [requestedByUserId], references: [id])
+  agentRunId       String?
+  justification    String
+  payload          Json           @default("{}")
+  decidedByUserId  String?
+  decidedByUser    User?          @relation("ApprovalDecider", fields: [decidedByUserId], references: [id])
+  decisionNotes    String?
+  decidedAt        DateTime?
+  expiresAt        DateTime?
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  negotiations Negotiation[]
+
+  @@index([organizationId, status, createdAt])
+}
+
+model AuditLog {
+  id             String       @id @default(cuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  actorType      String // user | agent | system | webhook
+  actorId        String?
+  action         String
+  entityType     String?
+  entityId       String?
+  before         Json?
+  after          Json?
+  ip             String?
+  createdAt      DateTime     @default(now())
+
+  @@index([organizationId, createdAt])
+  @@index([organizationId, entityType, entityId])
+}
+
+// ───────────────────────────── Agente de IA ─────────────────────────────────
+
+enum AgentRunStatus {
+  RUNNING
+  COMPLETED
+  FAILED
+  BLOCKED
+}
+
+model AgentRun {
+  id             String        @id @default(cuid())
+  organizationId String
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  conversationId String?
+  conversation   Conversation? @relation(fields: [conversationId], references: [id])
+  messageId      String?
+  message        Message?      @relation(fields: [messageId], references: [id])
+  receivableId   String?
+  receivable     Receivable?   @relation(fields: [receivableId], references: [id])
+  provider       String
+  model          String
+  status         AgentRunStatus @default(RUNNING)
+  intent         String?
+  intentConfidence Decimal?    @db.Decimal(4, 3)
+  promptInjectionSuspected Boolean @default(false)
+  inputSummary   String?
+  outputSummary  String?
+  tokensIn       Int           @default(0)
+  tokensOut      Int           @default(0)
+  costUsd        Decimal?      @db.Decimal(10, 6)
+  latencyMs      Int?
+  error          String?
+  createdAt      DateTime      @default(now())
+
+  toolCalls AgentToolCall[]
+
+  @@index([organizationId, createdAt])
+  @@index([conversationId])
+}
+
+model AgentToolCall {
+  id             String   @id @default(cuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  runId          String
+  run            AgentRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  toolName       String
+  input          Json     @default("{}")
+  output         Json?
+  status         String   @default("success") // success | error | denied
+  permission     String?
+  durationMs     Int?
+  error          String?
+  createdAt      DateTime @default(now())
+
+  @@index([organizationId, toolName])
+  @@index([runId])
+}

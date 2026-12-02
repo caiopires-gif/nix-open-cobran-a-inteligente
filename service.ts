@@ -1,192 +1,217 @@
-import { Prisma, type IntegrationType } from "@prisma/client";
+import { Prisma, type Channel, type MessageType } from "@prisma/client";
 import { db } from "@/server/db";
-import { NotFoundError, ValidationError } from "@/server/errors";
+import { NotFoundError } from "@/server/errors";
 import { logAudit } from "@/server/audit";
-import { decryptJson, encryptJson } from "@/server/security/crypto";
 
-export type IntegrationSecrets = {
-  accessToken?: string;
-  appSecret?: string;
-  verifyToken?: string;
-  apiKey?: string;
-  webhookSecret?: string;
-  username?: string;
-  password?: string;
-  token?: string;
-  [key: string]: string | undefined;
-};
-
-export type WhatsAppConfig = {
-  phoneNumberId?: string;
-  wabaId?: string;
-  appId?: string;
-  displayPhone?: string;
-  integrationName?: string;
-  webhookUrl?: string;
-};
-
-export async function listIntegrations(organizationId: string) {
-  const integrations = await db.integration.findMany({
-    where: { organizationId },
-    include: { _count: { select: { events: true } } },
-    orderBy: [{ type: "asc" }, { name: "asc" }],
-  });
-  return integrations.map(({ secretsEncrypted, ...rest }) => ({
-    ...rest,
-    hasSecrets: Boolean(secretsEncrypted),
-  }));
-}
-
-export async function getIntegration(organizationId: string, id: string) {
-  const integration = await db.integration.findFirst({ where: { id, organizationId } });
-  if (!integration) throw new NotFoundError("Integração");
-  return integration;
-}
-
-export async function upsertIntegration(params: {
+export async function getOrCreateConversation(params: {
   organizationId: string;
-  type: IntegrationType;
-  provider: string;
-  name: string;
-  config?: Record<string, unknown>;
-  secrets?: IntegrationSecrets;
-  actorId: string;
-  status?: "NOT_CONFIGURED" | "CONFIGURED" | "CONNECTED" | "ERROR" | "DISABLED";
+  customerId: string;
+  channel: Channel;
+  phone?: string | null;
 }) {
-  if (!params.provider.trim()) throw new ValidationError("Informe o provedor da integração.");
-  const existing = await db.integration.findUnique({
+  const existing = await db.conversation.findFirst({
     where: {
-      organizationId_type_provider: {
-        organizationId: params.organizationId,
-        type: params.type,
-        provider: params.provider,
+      organizationId: params.organizationId,
+      customerId: params.customerId,
+      channel: params.channel,
+      status: "OPEN",
+    },
+    orderBy: { lastMessageAt: "desc" },
+  });
+  if (existing) return existing;
+  return db.conversation.create({
+    data: {
+      organizationId: params.organizationId,
+      customerId: params.customerId,
+      channel: params.channel,
+      phone: params.phone ?? null,
+    },
+  });
+}
+
+export async function listConversations(organizationId: string, opts: { mode?: string; search?: string } = {}) {
+  return db.conversation.findMany({
+    where: {
+      organizationId,
+      ...(opts.mode ? { mode: opts.mode as "AGENT" } : {}),
+      ...(opts.search
+        ? { customer: { name: { contains: opts.search, mode: "insensitive" } } }
+        : {}),
+    },
+    include: {
+      customer: {
+        select: {
+          id: true,
+          name: true,
+          phone: true,
+          whatsappOptOut: true,
+          receivables: {
+            where: { status: { notIn: ["PAID", "CANCELLED"] } },
+            orderBy: { dueDate: "asc" },
+            take: 1,
+            select: { id: true, documentNumber: true, updatedAmount: true, dueDate: true, status: true },
+          },
+        },
+      },
+      messages: { orderBy: { createdAt: "desc" }, take: 1 },
+    },
+    orderBy: [{ lastMessageAt: "desc" }, { createdAt: "desc" }],
+    take: 100,
+  });
+}
+
+export async function getConversation(organizationId: string, id: string) {
+  const conversation = await db.conversation.findFirst({
+    where: { id, organizationId },
+    include: {
+      customer: {
+        select: {
+          id: true,
+          name: true,
+          phone: true,
+          document: true,
+          whatsappOptOut: true,
+          receivables: {
+            where: { status: { notIn: ["PAID", "CANCELLED"] } },
+            orderBy: { dueDate: "asc" },
+            select: { id: true, documentNumber: true, updatedAmount: true, dueDate: true, status: true },
+          },
+        },
+      },
+      messages: { orderBy: { createdAt: "asc" }, take: 300 },
+      runs: {
+        orderBy: { createdAt: "desc" },
+        take: 10,
+        include: { toolCalls: { orderBy: { createdAt: "asc" } } },
       },
     },
   });
+  if (!conversation) throw new NotFoundError("Conversa");
+  return conversation;
+}
 
-  const secretPatch = params.secrets
-    ? Object.fromEntries(
-        Object.entries(params.secrets).filter(([, v]) => typeof v === "string" && v.trim() !== ""),
-      )
-    : {};
-
-  let secretsEncrypted: string | null = existing?.secretsEncrypted ?? null;
-  if (Object.keys(secretPatch).length > 0) {
-    const previous = decryptJson<IntegrationSecrets>(existing?.secretsEncrypted ?? null) ?? {};
-    secretsEncrypted = encryptJson({ ...previous, ...secretPatch } as Record<string, unknown>);
+export async function appendMessage(params: {
+  organizationId: string;
+  conversationId: string;
+  customerId?: string | null;
+  direction: "INBOUND" | "OUTBOUND";
+  channel: Channel;
+  author: "AGENT" | "HUMAN" | "SYSTEM" | "CUSTOMER";
+  body?: string | null;
+  type?: MessageType;
+  status?: "QUEUED" | "SENT" | "DELIVERED" | "READ" | "FAILED" | "RECEIVED";
+  externalId?: string | null;
+  mediaUrl?: string | null;
+  mediaMimeType?: string | null;
+  templateName?: string | null;
+  intent?: string | null;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  rawPayload?: Record<string, unknown>;
+}) {
+  if (params.externalId) {
+    const existing = await db.message.findUnique({
+      where: { channel_externalId: { channel: params.channel, externalId: params.externalId } },
+    });
+    if (existing) return { message: existing, duplicate: true as const };
   }
 
-  const config = {
-    ...((existing?.config as Record<string, unknown> | null) ?? {}),
-    ...(params.config ?? {}),
-  };
+  const now = new Date();
+  const message = await db.message.create({
+    data: {
+      organizationId: params.organizationId,
+      conversationId: params.conversationId,
+      customerId: params.customerId ?? null,
+      direction: params.direction,
+      channel: params.channel,
+      type: params.type ?? "TEXT",
+      body: params.body ?? null,
+      status: params.status ?? (params.direction === "INBOUND" ? "RECEIVED" : "QUEUED"),
+      author: params.author,
+      externalId: params.externalId ?? null,
+      mediaUrl: params.mediaUrl ?? null,
+      mediaMimeType: params.mediaMimeType ?? null,
+      templateName: params.templateName ?? null,
+      intent: params.intent ?? null,
+      errorCode: params.errorCode ?? null,
+      errorMessage: params.errorMessage ?? null,
+      rawPayload: (params.rawPayload ?? {}) as Prisma.InputJsonValue,
+    },
+  });
 
-  const status =
-    params.status ??
-    (secretsEncrypted && Object.keys(config).length > 0 ? "CONFIGURED" : existing?.status ?? "NOT_CONFIGURED");
+  await db.conversation.update({
+    where: { id: params.conversationId },
+    data: {
+      lastMessageAt: now,
+      ...(params.direction === "INBOUND"
+        ? { lastInboundAt: now, unreadCount: { increment: 1 } }
+        : { lastOutboundAt: now }),
+    },
+  });
 
-  const integration = existing
-    ? await db.integration.update({
-        where: { id: existing.id },
-        data: {
-          name: params.name,
-          config: config as Prisma.InputJsonValue,
-          secretsEncrypted,
-          status,
-          lastError: null,
-        },
-      })
-    : await db.integration.create({
-        data: {
-          organizationId: params.organizationId,
-          type: params.type,
-          provider: params.provider,
-          name: params.name,
-          config: config as Prisma.InputJsonValue,
-          secretsEncrypted,
-          status,
-        },
-      });
+  return { message, duplicate: false as const };
+}
 
+export async function setConversationMode(params: {
+  organizationId: string;
+  conversationId: string;
+  mode: "AGENT" | "HUMAN";
+  userId: string;
+}) {
+  const conversation = await db.conversation.findFirst({
+    where: { id: params.conversationId, organizationId: params.organizationId },
+  });
+  if (!conversation) throw new NotFoundError("Conversa");
+  const updated = await db.conversation.update({
+    where: { id: conversation.id },
+    data: { mode: params.mode },
+  });
+  await db.message.create({
+    data: {
+      organizationId: params.organizationId,
+      conversationId: conversation.id,
+      direction: "OUTBOUND",
+      channel: conversation.channel,
+      type: "SYSTEM",
+      author: "SYSTEM",
+      status: "SENT",
+      body:
+        params.mode === "HUMAN"
+          ? "Conversa assumida por um atendente humano."
+          : "Conversa devolvida ao agente de IA.",
+    },
+  });
   await logAudit({
     organizationId: params.organizationId,
     actorType: "user",
-    actorId: params.actorId,
-    action: existing ? "integration.updated" : "integration.created",
-    entityType: "integration",
-    entityId: integration.id,
-    after: {
-      type: params.type,
-      provider: params.provider,
-      status,
-      secretFields: Object.keys(secretPatch),
-    },
+    actorId: params.userId,
+    action: "conversation.mode_changed",
+    entityType: "conversation",
+    entityId: conversation.id,
+    before: { mode: conversation.mode },
+    after: { mode: params.mode },
   });
-
-  const { secretsEncrypted: _hidden, ...safe } = integration;
-  return { ...safe, hasSecrets: Boolean(secretsEncrypted) };
+  return updated;
 }
 
-export async function setIntegrationStatus(
-  organizationId: string,
-  id: string,
-  status: "NOT_CONFIGURED" | "CONFIGURED" | "CONNECTED" | "ERROR" | "DISABLED",
-  lastError?: string | null,
-) {
-  const integration = await db.integration.findFirst({ where: { id, organizationId } });
-  if (!integration) throw new NotFoundError("Integração");
-  return db.integration.update({
-    where: { id },
-    data: { status, lastError: lastError ?? null },
+export async function markConversationRead(organizationId: string, id: string) {
+  await db.conversation.updateMany({
+    where: { id, organizationId },
+    data: { unreadCount: 0 },
   });
 }
 
-export async function getWhatsAppIntegration(organizationId: string) {
-  const integration = await db.integration.findFirst({
-    where: { organizationId, type: "WHATSAPP", provider: "meta" },
+export async function closeConversation(organizationId: string, id: string, userId: string) {
+  const conversation = await db.conversation.findFirst({ where: { id, organizationId } });
+  if (!conversation) throw new NotFoundError("Conversa");
+  const updated = await db.conversation.update({ where: { id }, data: { status: "CLOSED" } });
+  await logAudit({
+    organizationId,
+    actorType: "user",
+    actorId: userId,
+    action: "conversation.closed",
+    entityType: "conversation",
+    entityId: id,
   });
-  if (!integration) return null;
-  return {
-    integration,
-    config: (integration.config as WhatsAppConfig) ?? {},
-    secrets: decryptJson<IntegrationSecrets>(integration.secretsEncrypted) ?? {},
-  };
-}
-
-export async function getIntegrationById(organizationId: string, id: string) {
-  const integration = await db.integration.findFirst({ where: { id, organizationId } });
-  if (!integration) throw new NotFoundError("Integração");
-  return { integration, secrets: decryptJson<IntegrationSecrets>(integration.secretsEncrypted) ?? {} };
-}
-
-export async function recordIntegrationEvent(params: {
-  organizationId: string;
-  integrationId: string;
-  direction: "INBOUND" | "OUTBOUND";
-  eventType: string;
-  externalId?: string | null;
-  payload: Record<string, unknown>;
-  status?: string;
-  error?: string | null;
-}) {
-  try {
-    return await db.integrationEvent.create({
-      data: {
-        organizationId: params.organizationId,
-        integrationId: params.integrationId,
-        direction: params.direction,
-        eventType: params.eventType,
-        externalId: params.externalId ?? null,
-        payload: params.payload as Prisma.InputJsonValue,
-        status: params.status ?? "processed",
-        error: params.error ?? null,
-        processedAt: new Date(),
-      },
-    });
-  } catch (error) {
-    if ((error as { code?: string }).code === "P2002") {
-      return null; // evento duplicado
-    }
-    throw error;
-  }
+  return updated;
 }
