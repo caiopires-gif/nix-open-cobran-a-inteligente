@@ -1,0 +1,8 @@
+node_modules
+.next
+.tmp
+coverage
+*.log
+.env
+.env.local
+.git
